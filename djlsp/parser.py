@@ -11,10 +11,12 @@ from jedi.api.classes import Completion
 from lsprotocol.types import (
     CompletionItem,
     CompletionItemKind,
+    DocumentSymbol,
     Hover,
     Location,
     Position,
     Range,
+    SymbolKind,
 )
 from pygls.workspace import TextDocument
 
@@ -557,6 +559,68 @@ class TemplateParser:
             item.documentation = completion.docstring()
 
         return item
+
+    ###########################################################################
+    # Document Symbols
+    ###########################################################################
+    def document_symbols(self):
+        """Return DocumentSymbol tree for template outline."""
+        symbols = []
+
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+
+        for line_idx, line in enumerate(self.document.lines):
+            for ext_match in re_extends.finditer(line):
+                name = ext_match.group(1)
+                sc, ec = ext_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"extends: {name}",
+                    kind=SymbolKind.File,
+                    range=Range(
+                        start=Position(line=line_idx, character=0),
+                        end=Position(line=line_idx + 1, character=0),
+                    ),
+                    selection_range=Range(
+                        start=Position(line=line_idx, character=sc),
+                        end=Position(line=line_idx, character=ec),
+                    ),
+                ))
+
+            for inc_match in re_include.finditer(line):
+                name = inc_match.group(1)
+                sc, ec = inc_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"include: {name}",
+                    kind=SymbolKind.File,
+                    range=Range(
+                        start=Position(line=line_idx, character=0),
+                        end=Position(line=line_idx + 1, character=0),
+                    ),
+                    selection_range=Range(
+                        start=Position(line=line_idx, character=sc),
+                        end=Position(line=line_idx, character=ec),
+                    ),
+                ))
+
+            if block_match := re_block.search(line):
+                name = block_match.group(1)
+                sc, ec = block_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=name,
+                    kind=SymbolKind.Module,
+                    range=Range(
+                        start=Position(line=line_idx, character=0),
+                        end=Position(line=line_idx + 1, character=0),
+                    ),
+                    selection_range=Range(
+                        start=Position(line=line_idx, character=sc),
+                        end=Position(line=line_idx, character=ec),
+                    ),
+                ))
+
+        return symbols
 
     ###################################################################################
     # Hover
