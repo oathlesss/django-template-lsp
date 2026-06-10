@@ -17,6 +17,9 @@ from lsprotocol.types import (
     INITIALIZE,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
+    TEXT_DOCUMENT_DID_OPEN,
+    TEXT_DOCUMENT_DID_SAVE,
+    TEXT_DOCUMENT_DOCUMENT_SYMBOL,
     TEXT_DOCUMENT_HOVER,
     TEXT_DOCUMENT_REFERENCES,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
@@ -27,6 +30,9 @@ from lsprotocol.types import (
     DefinitionParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
+    DocumentSymbolParams,
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
@@ -515,6 +521,49 @@ def references(ls: DjangoTemplateLanguageServer, params: ReferenceParams):
             jedi_project=ls.jedi_project,
             document=ls.workspace.get_document(params.text_document.uri),
         ).references(params.position.line, params.position.character)
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+def _publish_diagnostics(ls: DjangoTemplateLanguageServer, uri: str):
+    """Run diagnostics on a document and publish them."""
+    try:
+        document = ls.workspace.get_document(uri)
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=document,
+        )
+        diags = parser.diagnostics()
+        ls.publish_diagnostics(uri, diags)
+    except Exception as e:
+        logger.error(f"Diagnostics failed for {uri}: {e}")
+
+
+@server.feature(TEXT_DOCUMENT_DID_OPEN)
+def did_open(ls: DjangoTemplateLanguageServer, params: DidOpenTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_OPEN}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DID_SAVE)
+def did_save(ls: DjangoTemplateLanguageServer, params: DidSaveTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_SAVE}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
+def document_symbol(
+    ls: DjangoTemplateLanguageServer, params: DocumentSymbolParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DOCUMENT_SYMBOL}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).document_symbols()
     except Exception as e:
         logger.error(e)
         return None
