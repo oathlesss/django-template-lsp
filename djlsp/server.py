@@ -15,6 +15,7 @@ import jedi
 from lsprotocol.types import (
     COMPLETION_ITEM_RESOLVE,
     INITIALIZE,
+    TEXT_DOCUMENT_CODE_ACTION,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
     TEXT_DOCUMENT_DID_OPEN,
@@ -27,6 +28,9 @@ from lsprotocol.types import (
     CompletionList,
     CompletionOptions,
     CompletionParams,
+    CodeActionOptions,
+    CodeActionKind,
+    CodeActionParams,
     DefinitionParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
@@ -564,6 +568,31 @@ def document_symbol(
             jedi_project=ls.jedi_project,
             document=ls.workspace.get_document(params.text_document.uri),
         ).document_symbols()
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+@server.feature(
+    TEXT_DOCUMENT_CODE_ACTION,
+    CodeActionOptions(code_action_kinds=[CodeActionKind.QuickFix]),
+)
+def code_action(
+    ls: DjangoTemplateLanguageServer, params: CodeActionParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_CODE_ACTION}")
+    try:
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        )
+        return parser.code_actions(
+            line=params.range.start.line,
+            character=params.range.start.character,
+            _range=params.range,
+            diagnostics=params.context.diagnostics,
+        )
     except Exception as e:
         logger.error(e)
         return None
