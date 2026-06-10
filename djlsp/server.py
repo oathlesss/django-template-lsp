@@ -632,6 +632,11 @@ def inlay_hint(ls: DjangoTemplateLanguageServer, params: InlayHintParams):
             jedi_project=ls.jedi_project,
             document=ls.workspace.get_document(params.text_document.uri),
         ).inlay_hints()
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
 @server.feature(
     TEXT_DOCUMENT_CODE_ACTION,
     CodeActionOptions(code_action_kinds=[CodeActionKind.QuickFix]),
