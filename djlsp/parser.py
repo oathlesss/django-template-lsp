@@ -11,6 +11,8 @@ from jedi.api.classes import Completion
 from lsprotocol.types import (
     CompletionItem,
     CompletionItemKind,
+    Diagnostic,
+    DiagnosticSeverity,
     Hover,
     Location,
     Position,
@@ -558,9 +560,179 @@ class TemplateParser:
 
         return item
 
-    ###################################################################################
+    ###########################################################################
+    # Diagnostics
+    ###########################################################################
+    def diagnostics(self):
+        """Scan the entire template and return Diagnostic warnings."""
+        items = []
+
+        context = self.get_context(line=None, character=None)
+        known_vars = set(context.keys())
+
+        loaded_libs = self.loaded_libraries
+
+        re_var = re.compile(r"{{\s*([\w.]+)")
+        re_url = re.compile(r"""{%\s*url\s+['"]([\w\-:]+)['"]""")
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block_open = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+        re_block_close = re.compile(r"{%\s*endblock\s+(\w+)?\s*%}")
+        re_tag_use = re.compile(r"{%\s*(\w+)")
+        TAG_NO_CONTEXT = {
+            "endblock", "endfor", "endif", "endwith", "endcomment",
+            "endautoescape", "endfilter", "endifchanged", "endspaceless",
+            "endverbatim", "endcache", "endlocalize", "endtimezone",
+            "endblocktrans", "endblocktranslate", "endlanguage",
+            "else", "elif", "empty", "plural",
+            "comment", "csrf_token", "debug", "spaceless", "load",
+            "extends", "include", "block", "url", "static",
+            "now", "cycle", "firstof", "regroup", "widthratio",
+            "lorem", "templatetag", "resetcycle", "verbatim",
+        }
+
+        for line_idx, line in enumerate(self.document.lines):
+            # Unresolved variables
+            for var_match in re_var.finditer(line):
+                var_name = var_match.group(1)
+                root_var = var_name.split(".")[0]
+                if (
+                    root_var not in known_vars
+                    and root_var not in {"True", "False", "None"}
+                    and not root_var.startswith("_")
+                ):
+                    sc = var_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(var_name)),
+                        ),
+                        message=(
+                            f"Unresolved variable '{var_name}'. "
+                            "Add a type hint with "
+                            "{# type var_name: module.ClassName #}"
+                        ),
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+            # Unknown URLs
+            for url_match in re_url.finditer(line):
+                url_name = url_match.group(1)
+                if url_name not in self.workspace_index.urls:
+                    sc = url_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(url_name)),
+                        ),
+                        message=f"Unresolved URL '{url_name}'.",
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+            # Missing extends template
+            for ext_match in re_extends.finditer(line):
+                tmpl_name = ext_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = ext_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(tmpl_name)),
+                        ),
+                        message=f"Template '{tmpl_name}' not found.",
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+            # Missing include template
+            for inc_match in re_include.finditer(line):
+                tmpl_name = inc_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = inc_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(tmpl_name)),
+                        ),
+                        message=f"Included template '{tmpl_name}' not found.",
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+        # Block/endblock matching
+        block_stack = []
+        for line_idx, line in enumerate(self.document.lines):
+            if open_match := re_block_open.search(line):
+                block_stack.append((open_match.group(1), line_idx))
+            if close_match := re_block_close.search(line):
+                close_name = close_match.group(1)
+                if not block_stack:
+                    sc = close_match.start(1) if close_name else close_match.start(0)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + (len(close_name) if close_name else 9)),
+                        ),
+                        message="Unexpected {% endblock %} with no matching {% block %}.",
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+                    continue
+                open_name, open_line = block_stack.pop()
+                if close_name and close_name != open_name:
+                    sc = close_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(close_name)),
+                        ),
+                        message=(
+                            f"Block name mismatch: 'endblock {close_name}' "
+                            f"closes 'block {open_name}' (line {open_line + 1})."
+                        ),
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+        # Tags used without load
+        # Map each tag to the library that provides it
+        tag_to_lib = {}
+        for lib_name, lib in self.workspace_index.libraries.items():
+            for tag_name in lib.tags:
+                tag_to_lib.setdefault(tag_name, lib_name)
+
+        for line_idx, line in enumerate(self.document.lines):
+            for tag_match in re_tag_use.finditer(line):
+                tag_name = tag_match.group(1)
+                if tag_name in TAG_NO_CONTEXT:
+                    continue
+                provider_lib = tag_to_lib.get(tag_name)
+                if (
+                    provider_lib
+                    and provider_lib != BUILTIN
+                    and provider_lib not in loaded_libs
+                ):
+                    sc = tag_match.start(1)
+                    items.append(Diagnostic(
+                        range=Range(
+                            start=Position(line=line_idx, character=sc),
+                            end=Position(line=line_idx, character=sc + len(tag_name)),
+                        ),
+                        message=(
+                            f"Tag '{tag_name}' requires "
+                            f"`{{% load {provider_lib} %}}`."
+                        ),
+                        severity=DiagnosticSeverity.Warning,
+                        source="django-template-lsp",
+                    ))
+
+        return items
+
+    ###########################################################################
     # Hover
-    ###################################################################################
+    ###########################################################################
     def hover(self, line, character):
         line_fragment = self.document.lines[line][:character]
         matchers = [
