@@ -1,0 +1,7 @@
+{% extends 'base.html' %}
+{% load django_app %}
+{% block content %}
+<h1>{{ title }}</h1>
+<p>{% url 'django_app:index' %}</p>
+{% include 'sidebar.html' %}
+{% endblock content %}
