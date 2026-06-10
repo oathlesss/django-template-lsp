@@ -15,20 +15,32 @@ import jedi
 from lsprotocol.types import (
     COMPLETION_ITEM_RESOLVE,
     INITIALIZE,
+    TEXT_DOCUMENT_CODE_ACTION,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
+    TEXT_DOCUMENT_DID_OPEN,
+    TEXT_DOCUMENT_DID_SAVE,
+    TEXT_DOCUMENT_DOCUMENT_SYMBOL,
     TEXT_DOCUMENT_HOVER,
+    TEXT_DOCUMENT_REFERENCES,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
     CompletionList,
     CompletionOptions,
     CompletionParams,
+    CodeActionOptions,
+    CodeActionKind,
+    CodeActionParams,
     DefinitionParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
+    DocumentSymbolParams,
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
+    ReferenceParams,
     Registration,
     RegistrationParams,
 )
@@ -502,3 +514,85 @@ def files_changed(
     logger.debug(f"PARAMS: {params}")
     # TODO: Do partial collect based on changed file type
     ls.get_django_data()
+
+
+@server.feature(TEXT_DOCUMENT_REFERENCES)
+def references(ls: DjangoTemplateLanguageServer, params: ReferenceParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_REFERENCES}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).references(params.position.line, params.position.character)
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+def _publish_diagnostics(ls: DjangoTemplateLanguageServer, uri: str):
+    """Run diagnostics on a document and publish them."""
+    try:
+        document = ls.workspace.get_document(uri)
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=document,
+        )
+        diags = parser.diagnostics()
+        ls.publish_diagnostics(uri, diags)
+    except Exception as e:
+        logger.error(f"Diagnostics failed for {uri}: {e}")
+
+
+@server.feature(TEXT_DOCUMENT_DID_OPEN)
+def did_open(ls: DjangoTemplateLanguageServer, params: DidOpenTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_OPEN}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DID_SAVE)
+def did_save(ls: DjangoTemplateLanguageServer, params: DidSaveTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_SAVE}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
+def document_symbol(
+    ls: DjangoTemplateLanguageServer, params: DocumentSymbolParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DOCUMENT_SYMBOL}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).document_symbols()
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+@server.feature(
+    TEXT_DOCUMENT_CODE_ACTION,
+    CodeActionOptions(code_action_kinds=[CodeActionKind.QuickFix]),
+)
+def code_action(
+    ls: DjangoTemplateLanguageServer, params: CodeActionParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_CODE_ACTION}")
+    try:
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        )
+        return parser.code_actions(
+            line=params.range.start.line,
+            character=params.range.start.character,
+            _range=params.range,
+            diagnostics=params.context.diagnostics,
+        )
+    except Exception as e:
+        logger.error(e)
+        return None

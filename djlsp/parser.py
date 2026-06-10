@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import re
 import time
 from functools import cached_property
@@ -9,12 +10,22 @@ from textwrap import dedent
 import jedi
 from jedi.api.classes import Completion
 from lsprotocol.types import (
+    CodeAction,
+    CodeActionKind,
+    Command,
     CompletionItem,
     CompletionItemKind,
+    Diagnostic,
+    DiagnosticSeverity,
+    DocumentSymbol,
     Hover,
+    InsertTextFormat,
     Location,
     Position,
     Range,
+    SymbolKind,
+    TextEdit,
+    WorkspaceEdit,
 )
 from pygls.workspace import TextDocument
 
@@ -316,6 +327,11 @@ class TemplateParser:
                 re.compile(r".*({{|{% \w+ ).*?([\w\d_\.]*)$"),
                 self.get_context_completions,
             ),
+            # Comment snippet trigger
+            (
+                re.compile(r".*{# $"),
+                self.get_comment_snippets,
+            ),
         ]
 
         for regex, completion in matchers:
@@ -429,6 +445,10 @@ class TemplateParser:
         prefix = match.group(1)
         logger.debug(f"Find tag matches for: {prefix}")
 
+        # Snippet completions when tag start has space but no tag name yet
+        if prefix == "" and match.group(0).endswith("{% "):
+            return self.get_snippet_completions(match, line=line, character=character)
+
         # Get all avaible tags in template
         available_tags = {
             tag.name: tag
@@ -467,6 +487,46 @@ class TemplateParser:
                 )
 
         return [tag for tag in tags.values() if tag.label.startswith(prefix)]
+
+    def get_snippet_completions(self, match, **kwargs):
+        """Return snippet completions for common Django template patterns."""
+        snippets = [
+            ("for", "for ${1:item} in ${2:items} %}\n    $0\n{% endfor"),
+            ("if", "if ${1:condition} %}\n    $0\n{% endif"),
+            ("ife", "if ${1:condition} %}\n    $0\n{% elif ${2:other} %}\n    \n{% else %}\n    \n{% endif"),
+            ("url", "url '${1:name}'$0"),
+            ("block", "block ${1:name} %}\n    $0\n{% endblock ${1:name}"),
+            ("static", "static '${1:path}'$0"),
+            ("with", "with ${1:var}=${2:value} %}\n    $0\n{% endwith"),
+            ("extends", "extends '${1:base.html}'$0"),
+            ("include", "include '${1:template}'$0"),
+            ("load", "load ${1:library}$0"),
+            ("comment", "comment %}\n    $0\n{% endcomment"),
+        ]
+        return [
+            CompletionItem(
+                label=f"{trigger}  (snippet)",
+                insert_text=body,
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text=f"000:{trigger}",
+                detail=f"{{% {trigger} %}} ...",
+            )
+            for trigger, body in snippets
+        ]
+
+    def get_comment_snippets(self, match, **kwargs):
+        """Return snippet completions for Django comments."""
+        return [
+            CompletionItem(
+                label="type  (snippet)",
+                insert_text="type ${1:var}: ${2:module.Class} #}$0",
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text="000:type",
+                detail="{# type var: module.Class #}",
+            ),
+        ]
 
     def get_filter_completions(self, match: Match, **kwargs):
         prefix = match.group(2)
@@ -557,6 +617,233 @@ class TemplateParser:
             item.documentation = completion.docstring()
 
         return item
+
+    ###########################################################################
+    # Document Symbols
+    ###########################################################################
+    def document_symbols(self):
+        symbols = []
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+        for line_idx, line in enumerate(self.document.lines):
+            for ext_match in re_extends.finditer(line):
+                name = ext_match.group(1)
+                sc, ec = ext_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"extends: {name}", kind=SymbolKind.File,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+            for inc_match in re_include.finditer(line):
+                name = inc_match.group(1)
+                sc, ec = inc_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"include: {name}", kind=SymbolKind.File,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+            if block_match := re_block.search(line):
+                name = block_match.group(1)
+                sc, ec = block_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=name, kind=SymbolKind.Module,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+        return symbols
+
+    ###########################################################################
+    # Code Actions
+    ###########################################################################
+    def code_actions(self, line, character, _range, diagnostics):
+        """Return quick-fix code actions for diagnostics."""
+        actions = []
+        diag_msgs = {(d.range.start.line, d.range.start.character, d.message) for d in (diagnostics or [])}
+
+        # Tag-to-library mapping for "missing load" fixes
+        tag_to_lib = {}
+        for lib_name, lib in self.workspace_index.libraries.items():
+            for tag_name in lib.tags:
+                tag_to_lib.setdefault(tag_name, lib_name)
+
+        for line_idx, src_line in enumerate(self.document.lines):
+            # === Missing {% load %} fix ===
+            re_tag = re.compile(r"{%\s*(\w+)")
+            for tm in re_tag.finditer(src_line):
+                tag_name = tm.group(1)
+                provider_lib = tag_to_lib.get(tag_name)
+                if provider_lib and provider_lib != BUILTIN and provider_lib not in self.loaded_libraries:
+                    expected_msg = f"Tag '{tag_name}' requires `{{% load {provider_lib} %}}`."
+                    if (line_idx, tm.start(1), expected_msg) in diag_msgs:
+                        # Find insertion point: after {% extends %} or at top
+                        insert_line = 0
+                        for li, l in enumerate(self.document.lines):
+                            if re.match(r"\s*{%\s*extends\s", l):
+                                insert_line = li + 1
+                                break
+                        edit = TextEdit(
+                            range=Range(
+                                start=Position(line=insert_line, character=0),
+                                end=Position(line=insert_line, character=0),
+                            ),
+                            new_text=f"{{% load {provider_lib} %}}\n",
+                        )
+                        actions.append(CodeAction(
+                            title=f"Add `{{% load {provider_lib} %}}`",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=WorkspaceEdit(changes={
+                                self.document.uri: [edit],
+                            }),
+                        ))
+
+            # === Block name mismatch fix ===
+            re_block_close = re.compile(r"{%\s*endblock\s+(\w+)?\s*%}")
+            if cm := re_block_close.search(src_line):
+                close_name = cm.group(1)
+                if close_name:
+                    # Find matching open block
+                    re_block_open = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+                    block_stack = []  # (name, line_idx)
+                    for li, l in enumerate(self.document.lines[:line_idx]):
+                        if om := re_block_open.search(l):
+                            block_stack.append((om.group(1), li))
+                        elif re_block_close.search(l):
+                            if block_stack:
+                                block_stack.pop()
+                    if block_stack and close_name != block_stack[-1][0]:
+                        open_name, open_line = block_stack[-1]
+                        expected_msg = f"Block name mismatch: 'endblock {close_name}' closes 'block {open_name}' (line {open_line+1})."
+                        if (line_idx, cm.start(1), expected_msg) in diag_msgs:
+                            edit = TextEdit(
+                                range=Range(
+                                    start=Position(line=line_idx, character=cm.start(1)),
+                                    end=Position(line=line_idx, character=cm.end(1)),
+                                ),
+                                new_text=open_name,
+                            )
+                            actions.append(CodeAction(
+                                title=f"Change endblock to `{open_name}`",
+                                kind=CodeActionKind.QuickFix,
+                                diagnostics=[d for d in (diagnostics or [])
+                                             if d.range.start.line == line_idx
+                                             and "Block name mismatch" in d.message],
+                                edit=WorkspaceEdit(changes={
+                                    self.document.uri: [edit],
+                                }),
+                            ))
+
+            # === Template not found -> create file ===
+            re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+            re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+            for m in re_extends.finditer(src_line):
+                tmpl_name = m.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    expected_msg = f"Template '{tmpl_name}' not found."
+                    if (line_idx, m.start(1), expected_msg) in diag_msgs:
+                        actions.append(CodeAction(
+                            title=f"Create template '{tmpl_name}'",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=None,
+                            command=Command(
+                                title=f"Create {tmpl_name}",
+                                command="djlsp.createTemplate",
+                                arguments=[tmpl_name],
+                            ),
+                        ))
+            for m in re_include.finditer(src_line):
+                tmpl_name = m.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    expected_msg = f"Included template '{tmpl_name}' not found."
+                    if (line_idx, m.start(1), expected_msg) in diag_msgs:
+                        actions.append(CodeAction(
+                            title=f"Create template '{tmpl_name}'",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=None,
+                            command=Command(
+                                title=f"Create {tmpl_name}",
+                                command="djlsp.createTemplate",
+                                arguments=[tmpl_name],
+                            ),
+                        ))
+
+        return actions
+
+    ###########################################################################
+    # Diagnostics
+    ###########################################################################
+    def diagnostics(self):
+        items = []
+        context = self.get_context(line=None, character=None)
+        known_vars = set(context.keys())
+        loaded_libs = self.loaded_libraries
+        re_var = re.compile(r"{{\s*([\w.]+)")
+        re_url = re.compile(r"""{%\s*url\s+['"]([\w\-:]+)['"]""")
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block_open = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+        re_block_close = re.compile(r"{%\s*endblock\s+(\w+)?\s*%}")
+        re_tag_use = re.compile(r"{%\s*(\w+)")
+        TAG_NO_CONTEXT = {"endblock","endfor","endif","endwith","endcomment","endautoescape","endfilter","endifchanged","endspaceless","endverbatim","endcache","endlocalize","endtimezone","endblocktrans","endblocktranslate","endlanguage","else","elif","empty","plural","comment","csrf_token","debug","spaceless","load","extends","include","block","url","static","now","cycle","firstof","regroup","widthratio","lorem","templatetag","resetcycle","verbatim"}
+        for line_idx, line in enumerate(self.document.lines):
+            for var_match in re_var.finditer(line):
+                var_name = var_match.group(1)
+                root_var = var_name.split(".")[0]
+                if root_var not in known_vars and root_var not in {"True","False","None"} and not root_var.startswith("_"):
+                    sc = var_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(var_name))),message=f"Unresolved variable '{var_name}'.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for url_match in re_url.finditer(line):
+                url_name = url_match.group(1)
+                if url_name not in self.workspace_index.urls:
+                    sc = url_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(url_name))),message=f"Unresolved URL '{url_name}'.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for ext_match in re_extends.finditer(line):
+                tmpl_name = ext_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = ext_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tmpl_name))),message=f"Template '{tmpl_name}' not found.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for inc_match in re_include.finditer(line):
+                tmpl_name = inc_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = inc_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tmpl_name))),message=f"Included template '{tmpl_name}' not found.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        block_stack = []
+        for line_idx, line in enumerate(self.document.lines):
+            if open_match := re_block_open.search(line):
+                block_stack.append((open_match.group(1), line_idx))
+            if close_match := re_block_close.search(line):
+                close_name = close_match.group(1)
+                if not block_stack:
+                    sc = close_match.start(1) if close_name else close_match.start(0)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+(len(close_name) if close_name else 9))),message="Unexpected {% endblock %} with no matching {% block %}.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+                    continue
+                open_name, open_line = block_stack.pop()
+                if close_name and close_name != open_name:
+                    sc = close_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(close_name))),message=f"Block name mismatch: 'endblock {close_name}' closes 'block {open_name}' (line {open_line+1}).",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        tag_to_lib = {}
+        for lib_name, lib in self.workspace_index.libraries.items():
+            for tag_name in lib.tags:
+                tag_to_lib.setdefault(tag_name, lib_name)
+        for line_idx, line in enumerate(self.document.lines):
+            for tag_match in re_tag_use.finditer(line):
+                tag_name = tag_match.group(1)
+                if tag_name in TAG_NO_CONTEXT:
+                    continue
+                provider_lib = tag_to_lib.get(tag_name)
+                if provider_lib and provider_lib != BUILTIN and provider_lib not in loaded_libs:
+                    sc = tag_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tag_name))),message=f"Tag '{tag_name}' requires `{{% load {provider_lib} %}}`.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        return items
 
     ###################################################################################
     # Hover
@@ -739,3 +1026,66 @@ class TemplateParser:
         if match_after := re.match(regex, self.document.lines[line][character:]):
             return first_part + match_after.group(1)
         return first_part
+
+    ###########################################################################
+    # References
+    ###########################################################################
+    def references(self, line, character):
+        """Find all references to the symbol at the cursor position."""
+        line_fragment = self.document.lines[line][:character]
+
+        # URL references
+        url_re = re.compile(r"""{%\s*url\s+['"]([\w\-:]*)""")
+        tmpl_re = re.compile(r"""{%\s*(extends|include)\s+['"]([^'"]*)""")
+
+        if url_match := url_re.search(line_fragment):
+            url_name = self._get_full_definition_name(
+                line, character, url_match.group(1), regex=r"^([\w\d:\-]+).*"
+            )
+            logger.debug(f"Find references for URL: {url_name}")
+            locations = []
+            re_url_ref = re.compile(
+                r"""{%\s*url\s+['"]""" + re.escape(url_name) + r"""['"]"""
+            )
+            for tmpl_name, tmpl in self.workspace_index.templates.items():
+                if tmpl.path:
+                    location, path = tmpl.path.split(":", 1)
+                    locations.append(
+                        self.create_location(location, path, 0)
+                    )
+            if url_name in self.workspace_index.url_references:
+                for ref_tmpl in self.workspace_index.url_references[url_name]:
+                    if tmpl := self.workspace_index.templates.get(ref_tmpl):
+                        if tmpl.path:
+                            loc, path = tmpl.path.split(":", 1)
+                            locations.append(
+                                self.create_location(loc, path, 0)
+                            )
+            return list({loc.uri: loc for loc in locations}.values())
+
+        # Template references (extends/include)
+        if tmpl_match := tmpl_re.search(line_fragment):
+            tmpl_name = self._get_full_definition_name(
+                line, character, tmpl_match.group(2),
+                regex=r"^([^'\"]+).*"
+            )
+            logger.debug(f"Find references for template: {tmpl_name}")
+            locations = []
+
+            # Self location
+            if tmpl := self.workspace_index.templates.get(tmpl_name):
+                if tmpl.path:
+                    loc, path = tmpl.path.split(":", 1)
+                    locations.append(self.create_location(loc, path, 0))
+
+            # Referencing templates
+            if tmpl_name in self.workspace_index.template_references:
+                for ref_tmpl in self.workspace_index.template_references[tmpl_name]:
+                    if ref_tmpl_data := self.workspace_index.templates.get(ref_tmpl):
+                        if ref_tmpl_data.path:
+                            loc, path = ref_tmpl_data.path.split(":", 1)
+                            locations.append(self.create_location(loc, path, 0))
+
+            return list({loc.uri: loc for loc in locations}.values())
+
+        return None
