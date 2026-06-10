@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import re
 import time
 from functools import cached_property
@@ -9,6 +10,9 @@ from textwrap import dedent
 import jedi
 from jedi.api.classes import Completion
 from lsprotocol.types import (
+    CodeAction,
+    CodeActionKind,
+    Command,
     CompletionItem,
     CompletionItemKind,
     Diagnostic,
@@ -26,6 +30,8 @@ from lsprotocol.types import (
     SemanticTokenModifiers,
     SemanticTokenTypes,
     SymbolKind,
+    TextEdit,
+    WorkspaceEdit,
 )
 from pygls.workspace import TextDocument
 
@@ -864,6 +870,130 @@ class TemplateParser:
                     ))
 
         return hints
+    # Code Actions
+    ###########################################################################
+    def code_actions(self, line, character, _range, diagnostics):
+        """Return quick-fix code actions for diagnostics."""
+        actions = []
+        diag_msgs = {(d.range.start.line, d.range.start.character, d.message) for d in (diagnostics or [])}
+
+        # Tag-to-library mapping for "missing load" fixes
+        tag_to_lib = {}
+        for lib_name, lib in self.workspace_index.libraries.items():
+            for tag_name in lib.tags:
+                tag_to_lib.setdefault(tag_name, lib_name)
+
+        for line_idx, src_line in enumerate(self.document.lines):
+            # === Missing {% load %} fix ===
+            re_tag = re.compile(r"{%\s*(\w+)")
+            for tm in re_tag.finditer(src_line):
+                tag_name = tm.group(1)
+                provider_lib = tag_to_lib.get(tag_name)
+                if provider_lib and provider_lib != BUILTIN and provider_lib not in self.loaded_libraries:
+                    expected_msg = f"Tag '{tag_name}' requires `{{% load {provider_lib} %}}`."
+                    if (line_idx, tm.start(1), expected_msg) in diag_msgs:
+                        # Find insertion point: after {% extends %} or at top
+                        insert_line = 0
+                        for li, l in enumerate(self.document.lines):
+                            if re.match(r"\s*{%\s*extends\s", l):
+                                insert_line = li + 1
+                                break
+                        edit = TextEdit(
+                            range=Range(
+                                start=Position(line=insert_line, character=0),
+                                end=Position(line=insert_line, character=0),
+                            ),
+                            new_text=f"{{% load {provider_lib} %}}\n",
+                        )
+                        actions.append(CodeAction(
+                            title=f"Add `{{% load {provider_lib} %}}`",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=WorkspaceEdit(changes={
+                                self.document.uri: [edit],
+                            }),
+                        ))
+
+            # === Block name mismatch fix ===
+            re_block_close = re.compile(r"{%\s*endblock\s+(\w+)?\s*%}")
+            if cm := re_block_close.search(src_line):
+                close_name = cm.group(1)
+                if close_name:
+                    # Find matching open block
+                    re_block_open = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+                    block_stack = []  # (name, line_idx)
+                    for li, l in enumerate(self.document.lines[:line_idx]):
+                        if om := re_block_open.search(l):
+                            block_stack.append((om.group(1), li))
+                        elif re_block_close.search(l):
+                            if block_stack:
+                                block_stack.pop()
+                    if block_stack and close_name != block_stack[-1][0]:
+                        open_name, open_line = block_stack[-1]
+                        expected_msg = f"Block name mismatch: 'endblock {close_name}' closes 'block {open_name}' (line {open_line+1})."
+                        if (line_idx, cm.start(1), expected_msg) in diag_msgs:
+                            edit = TextEdit(
+                                range=Range(
+                                    start=Position(line=line_idx, character=cm.start(1)),
+                                    end=Position(line=line_idx, character=cm.end(1)),
+                                ),
+                                new_text=open_name,
+                            )
+                            actions.append(CodeAction(
+                                title=f"Change endblock to `{open_name}`",
+                                kind=CodeActionKind.QuickFix,
+                                diagnostics=[d for d in (diagnostics or [])
+                                             if d.range.start.line == line_idx
+                                             and "Block name mismatch" in d.message],
+                                edit=WorkspaceEdit(changes={
+                                    self.document.uri: [edit],
+                                }),
+                            ))
+
+            # === Template not found -> create file ===
+            re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+            re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+            for m in re_extends.finditer(src_line):
+                tmpl_name = m.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    expected_msg = f"Template '{tmpl_name}' not found."
+                    if (line_idx, m.start(1), expected_msg) in diag_msgs:
+                        actions.append(CodeAction(
+                            title=f"Create template '{tmpl_name}'",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=None,
+                            command=Command(
+                                title=f"Create {tmpl_name}",
+                                command="djlsp.createTemplate",
+                                arguments=[tmpl_name],
+                            ),
+                        ))
+            for m in re_include.finditer(src_line):
+                tmpl_name = m.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    expected_msg = f"Included template '{tmpl_name}' not found."
+                    if (line_idx, m.start(1), expected_msg) in diag_msgs:
+                        actions.append(CodeAction(
+                            title=f"Create template '{tmpl_name}'",
+                            kind=CodeActionKind.QuickFix,
+                            diagnostics=[d for d in (diagnostics or [])
+                                         if d.range.start.line == line_idx
+                                         and d.message == expected_msg],
+                            edit=None,
+                            command=Command(
+                                title=f"Create {tmpl_name}",
+                                command="djlsp.createTemplate",
+                                arguments=[tmpl_name],
+                            ),
+                        ))
+
+        return actions
+
     ###########################################################################
     # Diagnostics
     ###########################################################################
