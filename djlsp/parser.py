@@ -14,6 +14,8 @@ from lsprotocol.types import (
     Diagnostic,
     DiagnosticSeverity,
     DocumentSymbol,
+    FoldingRange,
+    FoldingRangeKind,
     Hover,
     InsertTextFormat,
     Location,
@@ -895,6 +897,59 @@ class TemplateParser:
         if match_after := re.match(regex, self.document.lines[line][character:]):
             return first_part + match_after.group(1)
         return first_part
+
+    ###########################################################################
+    # Folding Ranges
+    ###########################################################################
+    def folding_ranges(self):
+        """Return folding ranges for Django template blocks."""
+        ranges = []
+        # Pairs of (opening pattern, closing tag names), sorted longest-first
+        # to avoid mis-matching (e.g. 'endblocktranslate' before 'endblock')
+        fold_pairs = [
+            (re.compile(r"{%\s*blocktranslate"), ["endblocktranslate"]),
+            (re.compile(r"{%\s*blocktrans"), ["endblocktrans"]),
+            (re.compile(r"{%\s*block\s"), ["endblock"]),
+            (re.compile(r"{%\s*for\s"), ["endfor"]),
+            (re.compile(r"{%\s*if\s"), ["endif"]),
+            (re.compile(r"{%\s*with\s"), ["endwith"]),
+            (re.compile(r"{%\s*comment\s*%}"), ["endcomment"]),
+            (re.compile(r"{%\s*autoescape\s"), ["endautoescape"]),
+            (re.compile(r"{%\s*filter\s"), ["endfilter"]),
+            (re.compile(r"{%\s*spaceless\s*%}"), ["endspaceless"]),
+            (re.compile(r"{%\s*ifchanged\s"), ["endifchanged"]),
+            (re.compile(r"{%\s*verbatim\s"), ["endverbatim"]),
+            (re.compile(r"{%\s*cache\s"), ["endcache"]),
+            (re.compile(r"{%\s*localize\s"), ["endlocalize"]),
+            (re.compile(r"{%\s*timezone\s"), ["endtimezone"]),
+            (re.compile(r"{%\s*language\s"), ["endlanguage"]),
+        ]
+        # Match closing/control tags
+        closing_re = re.compile(r"{%\s*(end\w+|else|elif|empty)\s")
+        stack = []
+        for line_idx, line in enumerate(self.document.lines):
+            # Try closing tags first (nested structures)
+            if stack and (close_match := closing_re.search(line)):
+                close_word = close_match.group(1)
+                _, open_line, close_tags = stack[-1]
+                if close_word in close_tags:
+                    stack.pop()
+                    if line_idx > open_line:
+                        ranges.append(FoldingRange(
+                            start_line=open_line,
+                            end_line=line_idx,
+                            kind=FoldingRangeKind.Region,
+                        ))
+                # else: elif/else/empty — open a new sub-region implicitly
+                # by closing the previous and opening the current
+
+            # Then check for opening tags
+            for open_re, close_tags in fold_pairs:
+                if open_re.search(line):
+                    stack.append((line.find("{%"), line_idx, close_tags))
+                    break
+
+        return ranges
 
     ###########################################################################
     # References

@@ -20,6 +20,7 @@ from lsprotocol.types import (
     TEXT_DOCUMENT_DID_OPEN,
     TEXT_DOCUMENT_DID_SAVE,
     TEXT_DOCUMENT_DOCUMENT_SYMBOL,
+    TEXT_DOCUMENT_FOLDING_RANGE,
     TEXT_DOCUMENT_HOVER,
     TEXT_DOCUMENT_REFERENCES,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
@@ -34,6 +35,7 @@ from lsprotocol.types import (
     DidSaveTextDocumentParams,
     DocumentSymbolParams,
     FileSystemWatcher,
+    FoldingRangeParams,
     HoverParams,
     InitializeParams,
     ReferenceParams,
@@ -521,6 +523,20 @@ def references(ls: DjangoTemplateLanguageServer, params: ReferenceParams):
             jedi_project=ls.jedi_project,
             document=ls.workspace.get_document(params.text_document.uri),
         ).references(params.position.line, params.position.character)
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+@server.feature(TEXT_DOCUMENT_FOLDING_RANGE)
+def folding_range(ls: DjangoTemplateLanguageServer, params: FoldingRangeParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_FOLDING_RANGE}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).folding_ranges()
     except Exception as e:
         logger.error(e)
         return None
