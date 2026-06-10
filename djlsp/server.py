@@ -23,6 +23,7 @@ from lsprotocol.types import (
     TEXT_DOCUMENT_FOLDING_RANGE,
     TEXT_DOCUMENT_HOVER,
     TEXT_DOCUMENT_REFERENCES,
+    TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
     CompletionList,
@@ -41,6 +42,8 @@ from lsprotocol.types import (
     ReferenceParams,
     Registration,
     RegistrationParams,
+    SemanticTokensLegend,
+    SemanticTokensParams,
 )
 from pygls.server import LanguageServer
 
@@ -567,6 +570,35 @@ def did_open(ls: DjangoTemplateLanguageServer, params: DidOpenTextDocumentParams
 def did_save(ls: DjangoTemplateLanguageServer, params: DidSaveTextDocumentParams):
     logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_SAVE}")
     _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL)
+def semantic_tokens_full(
+    ls: DjangoTemplateLanguageServer, params: SemanticTokensParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL}")
+    try:
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        )
+        data = parser.semantic_tokens()
+        from lsprotocol.types import SemanticTokens
+        return SemanticTokens(
+            data=data,
+            result_id=None,
+        )
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+# Semantic token legend
+SEMANTIC_TOKEN_LEGEND = SemanticTokensLegend(
+    token_types=[str(t) for t in TemplateParser.TOKEN_TYPES],
+    token_modifiers=[str(m) for m in TemplateParser.TOKEN_MODIFIERS],
+)
 
 
 @server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
