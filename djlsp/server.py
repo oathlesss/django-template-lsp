@@ -17,6 +17,8 @@ from lsprotocol.types import (
     INITIALIZE,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
+    TEXT_DOCUMENT_DID_OPEN,
+    TEXT_DOCUMENT_DID_SAVE,
     TEXT_DOCUMENT_HOVER,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
@@ -24,8 +26,11 @@ from lsprotocol.types import (
     CompletionOptions,
     CompletionParams,
     DefinitionParams,
+    Diagnostic,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
@@ -502,3 +507,30 @@ def files_changed(
     logger.debug(f"PARAMS: {params}")
     # TODO: Do partial collect based on changed file type
     ls.get_django_data()
+
+
+def _publish_diagnostics(ls: DjangoTemplateLanguageServer, uri: str):
+    """Run diagnostics on a document and publish them."""
+    try:
+        document = ls.workspace.get_document(uri)
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=document,
+        )
+        diags = parser.diagnostics()
+        ls.publish_diagnostics(uri, diags)
+    except Exception as e:
+        logger.error(f"Diagnostics failed for {uri}: {e}")
+
+
+@server.feature(TEXT_DOCUMENT_DID_OPEN)
+def did_open(ls: DjangoTemplateLanguageServer, params: DidOpenTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_OPEN}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DID_SAVE)
+def did_save(ls: DjangoTemplateLanguageServer, params: DidSaveTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_SAVE}")
+    _publish_diagnostics(ls, params.text_document.uri)
