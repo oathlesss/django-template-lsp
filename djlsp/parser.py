@@ -12,6 +12,7 @@ from lsprotocol.types import (
     CompletionItem,
     CompletionItemKind,
     Hover,
+    InsertTextFormat,
     Location,
     Position,
     Range,
@@ -316,6 +317,11 @@ class TemplateParser:
                 re.compile(r".*({{|{% \w+ ).*?([\w\d_\.]*)$"),
                 self.get_context_completions,
             ),
+            # Comment snippet trigger
+            (
+                re.compile(r".*{# $"),
+                self.get_comment_snippets,
+            ),
         ]
 
         for regex, completion in matchers:
@@ -429,6 +435,11 @@ class TemplateParser:
         prefix = match.group(1)
         logger.debug(f"Find tag matches for: {prefix}")
 
+        # Snippet completions when tag start has space but no tag name yet
+        # "{% " → snippets, "{%" → regular tags
+        if prefix == "" and match.group(0).endswith("{% "):
+            return self.get_snippet_completions(match, line=line, character=character)
+
         # Get all avaible tags in template
         available_tags = {
             tag.name: tag
@@ -467,6 +478,46 @@ class TemplateParser:
                 )
 
         return [tag for tag in tags.values() if tag.label.startswith(prefix)]
+
+    def get_snippet_completions(self, match, **kwargs):
+        """Return snippet completions for common Django template patterns."""
+        snippets = [
+            ("for", "for ${1:item} in ${2:items} %}\n    $0\n{% endfor"),
+            ("if", "if ${1:condition} %}\n    $0\n{% endif"),
+            ("ife", "if ${1:condition} %}\n    $0\n{% elif ${2:other} %}\n    \n{% else %}\n    \n{% endif"),
+            ("url", "url '${1:name}'$0"),
+            ("block", "block ${1:name} %}\n    $0\n{% endblock ${1:name}"),
+            ("static", "static '${1:path}'$0"),
+            ("with", "with ${1:var}=${2:value} %}\n    $0\n{% endwith"),
+            ("extends", "extends '${1:base.html}'$0"),
+            ("include", "include '${1:template}'$0"),
+            ("load", "load ${1:library}$0"),
+            ("comment", "comment %}\n    $0\n{% endcomment"),
+        ]
+        return [
+            CompletionItem(
+                label=f"{trigger}  (snippet)",
+                insert_text=body,
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text=f"000:{trigger}",
+                detail=f"{{% {trigger} %}} ...",
+            )
+            for trigger, body in snippets
+        ]
+
+    def get_comment_snippets(self, match, **kwargs):
+        """Return snippet completions for Django comments."""
+        return [
+            CompletionItem(
+                label="type  (snippet)",
+                insert_text="type ${1:var}: ${2:module.Class} #}$0",
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text="000:type",
+                detail="{# type var: module.Class #}",
+            ),
+        ]
 
     def get_filter_completions(self, match: Match, **kwargs):
         prefix = match.group(2)
