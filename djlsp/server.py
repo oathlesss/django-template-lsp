@@ -18,6 +18,7 @@ from lsprotocol.types import (
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
     TEXT_DOCUMENT_HOVER,
+    TEXT_DOCUMENT_REFERENCES,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
     CompletionList,
@@ -29,6 +30,7 @@ from lsprotocol.types import (
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
+    ReferenceParams,
     Registration,
     RegistrationParams,
 )
@@ -502,3 +504,17 @@ def files_changed(
     logger.debug(f"PARAMS: {params}")
     # TODO: Do partial collect based on changed file type
     ls.get_django_data()
+
+
+@server.feature(TEXT_DOCUMENT_REFERENCES)
+def references(ls: DjangoTemplateLanguageServer, params: ReferenceParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_REFERENCES}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).references(params.position.line, params.position.character)
+    except Exception as e:
+        logger.error(e)
+        return None
