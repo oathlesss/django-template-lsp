@@ -19,6 +19,8 @@ from lsprotocol.types import (
     Location,
     Position,
     Range,
+    SemanticTokenModifiers,
+    SemanticTokenTypes,
     SymbolKind,
 )
 from pygls.workspace import TextDocument
@@ -646,6 +648,141 @@ class TemplateParser:
                     selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
                 ))
         return symbols
+
+    ###########################################################################
+    # Semantic Tokens
+    ###########################################################################
+
+    # Token legend indices (order MUST stay stable)
+    TOKEN_TYPES = [
+        SemanticTokenTypes.Keyword,       # 0: Django tags
+        SemanticTokenTypes.Function,      # 1: Filters
+        SemanticTokenTypes.Variable,      # 2: Context variables
+        SemanticTokenTypes.String,        # 3: Quoted strings
+        SemanticTokenTypes.Namespace,     # 4: Library names in {% load %}
+        SemanticTokenTypes.Property,      # 5: Block names
+        SemanticTokenTypes.Comment,       # 6: Django comments
+    ]
+    TOKEN_MODIFIERS = [
+        SemanticTokenModifiers.Declaration,     # 0
+        SemanticTokenModifiers.Readonly,        # 1
+        SemanticTokenModifiers.DefaultLibrary,  # 2
+    ]
+
+    def semantic_tokens(self):
+        """Return encoded semantic tokens for the entire document."""
+        data = []
+        prev_line = 0
+        prev_char = 0
+
+        # Tag keywords (built-in + library tags) for type 0
+        tag_keywords = {
+            "autoescape", "block", "comment", "csrf_token", "cycle", "debug",
+            "extends", "filter", "firstof", "for", "if", "ifchanged",
+            "include", "load", "lorem", "now", "regroup", "resetcycle",
+            "spaceless", "templatetag", "url", "verbatim", "widthratio",
+            "with", "endautoescape", "endblock", "endcomment", "endfilter",
+            "endfor", "endif", "endifchanged", "endspaceless", "endverbatim",
+            "endwith", "else", "elif", "empty",
+            "blocktrans", "endblocktrans", "blocktranslate", "endblocktranslate",
+            "get_available_languages", "get_language_info", "get_current_language",
+            "get_current_language_bidi", "trans", "translate",
+            "language", "endlanguage",
+            "localize", "endlocalize", "timezone", "endtimezone",
+            "get_current_timezone",
+            "static", "get_static_prefix", "get_media_prefix",
+            "cache", "endcache", "get_language_info_list",
+        }
+
+        def encode(line_num, char_start, length, type_idx, modifier_flags=0):
+            """Encode a token using delta encoding."""
+            nonlocal prev_line, prev_char
+            delta_line = line_num - prev_line
+            delta_char = char_start - (prev_char if delta_line == 0 else 0)
+            prev_line = line_num
+            prev_char = char_start
+            data.extend([delta_line, delta_char, length, type_idx, modifier_flags])
+
+        for line_idx, line in enumerate(self.document.lines):
+            pos = 0
+            while pos < len(line):
+                # Django comment {# ... #}
+                if line[pos:].startswith('{#') and pos + 1 < len(line):
+                    end = line.index('#}', pos + 2) if '#}' in line[pos+2:] else len(line)
+                    encode(line_idx, pos, end - pos + 2, 6)  # type: comment
+                    pos = end + 2
+                    continue
+
+                # Django tag {% ... %}
+                if line[pos:].startswith('{%') and pos + 1 < len(line):
+                    end_pos = line.index('%}', pos + 2) if '%}' in line[pos+2:] else len(line)
+                    tag_raw = line[pos+2:end_pos]
+                    tag_content = tag_raw.strip()
+
+                    # Emit the tag keyword
+                    parts = tag_content.split(None, 1)
+                    if parts:
+                        keyword = parts[0]
+                        # Find keyword position in the raw tag (account for leading whitespace)
+                        kw_pos = tag_raw.find(keyword)
+                        if kw_pos != -1:
+                            encode(line_idx, pos + 2 + kw_pos,
+                                   len(keyword), 0)  # type: keyword
+
+                            # Emit block name as property
+                            if keyword in ("block", "endblock") and len(parts) > 1:
+                                name_parts = parts[1].split(None, 1)
+                                name = name_parts[0]
+                                name_pos = tag_raw.find(name, kw_pos + len(keyword))
+                                if name_pos != -1:
+                                    encode(line_idx, pos + 2 + name_pos,
+                                           len(name), 5)  # type: property
+
+                            # Emit library names as namespace
+                            if keyword == "load" and len(parts) > 1:
+                                after_kw = kw_pos + len(keyword)
+                                for lib in parts[1].split():
+                                    lib_pos = tag_raw.find(lib, after_kw)
+                                    if lib_pos != -1:
+                                        encode(line_idx, pos + 2 + lib_pos, len(lib), 4)
+
+                    pos = end_pos + 2
+                    continue
+
+                # Django variable {{ ... }} — highlight the filter names
+                if line[pos:].startswith('{{') and pos + 1 < len(line):
+                    end_pos = line.index('}}', pos + 2) if '}}' in line[pos+2:] else len(line)
+                    var_content = line[pos+2:end_pos]
+                    # Emit filter names
+                    pipe_pos = var_content.find('|')
+                    while pipe_pos != -1:
+                        filter_start = pipe_pos + 1
+                        filter_end = filter_start
+                        while filter_end < len(var_content) and (
+                            var_content[filter_end].isalnum() or var_content[filter_end] == '_'):
+                            filter_end += 1
+                        if filter_end > filter_start:
+                            filter_name = var_content[filter_start:filter_end]
+                            encode(line_idx, pos + 2 + filter_start, len(filter_name), 1, 0)  # type: function
+                        pipe_pos = var_content.find('|', filter_end)
+                    pos = end_pos + 2
+                    continue
+
+                # String literals (in extends, include, url, static)
+                if pos < len(line) and line[pos] in ("'", '"'):
+                    quote = line[pos]
+                    end_q = line.find(quote, pos + 1)
+                    if end_q != -1:
+                        # Check if this comes after a relevant tag
+                        before = line[:pos].strip()
+                        if any(before.endswith(w) for w in ('extends', 'include', 'url', 'static')):
+                            encode(line_idx, pos + 1, end_q - pos - 1, 3, 0)  # type: string
+                        pos = end_q + 1
+                        continue
+
+                pos += 1
+
+        return data
 
     ###########################################################################
     # Diagnostics
