@@ -10,14 +10,15 @@ This LSP supports:
 ### Completions
 
 - **Custom Tags and Filters**: Autocomplete for your custom template tags and filters.
-- **Template**: Suggestions for `extends` and `includes` statements.
+- **Template**: Suggestions for `extends` and `include` statements.
 - **Load Tag**: Autocomplete for `{% load %}` tags.
 - **Static Files**: Path suggestions for `{% static %}` tags.
 - **URLs**: Autocomplete for `{% url %}` tags.
+- **Snippets**: Code snippets for common Django template patterns (`for`, `if`, `block`, `url`, `static`, etc.).
 
 ### Go to Definitions
 
-- **Template**: Jump directly to the templates used in `extends` and `includes`.
+- **Template**: Jump directly to the templates used in `extends` and `include`.
 - **URL Tag**: Navigate to the views referenced in `{% url %}` tags.
 - **Tags and Filters**: Quickly access the definitions of custom tags and filters.
 - **Context Variables**: Partial support for jumping to context definitions.
@@ -26,6 +27,53 @@ This LSP supports:
 
 - **URLs**: Inline documentation for `{% url %}` tags.
 - **Tags and Filters**: Detailed descriptions for template tags and filters.
+
+### Diagnostics
+
+Real-time warnings as you type:
+
+- Unresolved template variables
+- Unknown URL names
+- Template not found in `extends`/`include`
+- Mismatched `{% block %}` / `{% endblock %}` names
+- Custom tags used without `{% load %}`
+
+### Document Symbols
+
+Outline/sidebar view showing `extends`, `include`, and `block` entries for quick navigation.
+
+### References
+
+Find all usages of a URL name or template name across your entire project.
+
+### Folding Ranges
+
+Collapse/expand Django template blocks directly in your editor:
+`{% block %}`, `{% for %}`, `{% if %}`, `{% with %}`, `{% comment %}`, and more.
+
+### Semantic Tokens
+
+Rich syntax highlighting that distinguishes:
+- Template tags as **keywords**
+- Filters as **functions**
+- Library names in `{% load %}` as **namespaces**
+- Block names as **properties**
+- Django comments `{# #}` highlighted separately
+
+### Inlay Hints
+
+Inline annotations that show resolved paths and types after `%}` or `}}`:
+- URL name → source file location (e.g. `→ src/app/urls.py:15`)
+- `extends`/`include` → resolved template path
+- `{% static %}` → resolved static file path
+- `{# type var: Type #}` → type annotation displayed next to variable usage
+
+### Code Actions
+
+Quick fixes accessible via `Ctrl+.` (or your editor's equivalent):
+- **Missing `{% load %}`**: Auto-inserts the required load statement
+- **Block name mismatch**: Corrects `{% endblock sidebar %}` to match `{% block content %}`
+- **Template not found**: Offers to create the missing template file
 
 
 ## Support (tested)
