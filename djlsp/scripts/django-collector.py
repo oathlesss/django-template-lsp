@@ -196,6 +196,8 @@ class DjangoIndexCollector:
         self.libraries = {}
         self.templates: dict[str, Template] = {}
         self.global_template_context = {}
+        self.url_references: dict[str, list[str]] = {}
+        self.template_references: dict[str, list[str]] = {}
 
     def collect(self):
         self.file_watcher_globs = self.get_file_watcher_globs()
@@ -208,6 +210,9 @@ class DjangoIndexCollector:
         # Third party collectors
         self.collect_for_wagtail()
 
+        # Build cross-reference indexes
+        self._build_references()
+
     def to_json(self):
         return json.dumps(
             {
@@ -217,9 +222,43 @@ class DjangoIndexCollector:
                 "libraries": self.libraries,
                 "templates": self.templates,
                 "global_template_context": self.global_template_context,
+                "url_references": self.url_references,
+                "template_references": self.template_references,
             },
             indent=4,
         )
+
+    def _build_references(self):
+        """Build cross-reference indexes for find-references support."""
+        import re
+
+        re_url = re.compile(r"""{%\s*url\s+['"]([\w\-:]+)['"]""")
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+
+        for template_name, template in self.templates.items():
+            content = getattr(template, "content", "")
+            if not content:
+                continue
+
+            # URL references
+            for url_match in re_url.finditer(content):
+                url_name = url_match.group(1)
+                self.url_references.setdefault(url_name, []).append(
+                    template_name
+                )
+
+            # Template references (extends/include)
+            for ext_match in re_extends.finditer(content):
+                ref_name = ext_match.group(1)
+                self.template_references.setdefault(ref_name, []).append(
+                    template_name
+                )
+            for inc_match in re_include.finditer(content):
+                ref_name = inc_match.group(1)
+                self.template_references.setdefault(ref_name, []).append(
+                    template_name
+                )
 
     def get_source_from_type(self, type_):
         def unwrap(func):

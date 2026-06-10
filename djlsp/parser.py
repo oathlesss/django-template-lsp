@@ -739,3 +739,66 @@ class TemplateParser:
         if match_after := re.match(regex, self.document.lines[line][character:]):
             return first_part + match_after.group(1)
         return first_part
+
+    ###########################################################################
+    # References
+    ###########################################################################
+    def references(self, line, character):
+        """Find all references to the symbol at the cursor position."""
+        line_fragment = self.document.lines[line][:character]
+
+        # URL references
+        url_re = re.compile(r"""{%\s*url\s+['"]([\w\-:]*)""")
+        tmpl_re = re.compile(r"""{%\s*(extends|include)\s+['"]([^'"]*)""")
+
+        if url_match := url_re.search(line_fragment):
+            url_name = self._get_full_definition_name(
+                line, character, url_match.group(1), regex=r"^([\w\d:\-]+).*"
+            )
+            logger.debug(f"Find references for URL: {url_name}")
+            locations = []
+            re_url_ref = re.compile(
+                r"""{%\s*url\s+['"]""" + re.escape(url_name) + r"""['"]"""
+            )
+            for tmpl_name, tmpl in self.workspace_index.templates.items():
+                if tmpl.path:
+                    location, path = tmpl.path.split(":", 1)
+                    locations.append(
+                        self.create_location(location, path, 0)
+                    )
+            if url_name in self.workspace_index.url_references:
+                for ref_tmpl in self.workspace_index.url_references[url_name]:
+                    if tmpl := self.workspace_index.templates.get(ref_tmpl):
+                        if tmpl.path:
+                            loc, path = tmpl.path.split(":", 1)
+                            locations.append(
+                                self.create_location(loc, path, 0)
+                            )
+            return list({loc.uri: loc for loc in locations}.values())
+
+        # Template references (extends/include)
+        if tmpl_match := tmpl_re.search(line_fragment):
+            tmpl_name = self._get_full_definition_name(
+                line, character, tmpl_match.group(2),
+                regex=r"^([^'\"]+).*"
+            )
+            logger.debug(f"Find references for template: {tmpl_name}")
+            locations = []
+
+            # Self location
+            if tmpl := self.workspace_index.templates.get(tmpl_name):
+                if tmpl.path:
+                    loc, path = tmpl.path.split(":", 1)
+                    locations.append(self.create_location(loc, path, 0))
+
+            # Referencing templates
+            if tmpl_name in self.workspace_index.template_references:
+                for ref_tmpl in self.workspace_index.template_references[tmpl_name]:
+                    if ref_tmpl_data := self.workspace_index.templates.get(ref_tmpl):
+                        if ref_tmpl_data.path:
+                            loc, path = ref_tmpl_data.path.split(":", 1)
+                            locations.append(self.create_location(loc, path, 0))
+
+            return list({loc.uri: loc for loc in locations}.values())
+
+        return None
