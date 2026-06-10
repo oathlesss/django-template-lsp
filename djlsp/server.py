@@ -21,6 +21,7 @@ from lsprotocol.types import (
     TEXT_DOCUMENT_DID_SAVE,
     TEXT_DOCUMENT_DOCUMENT_SYMBOL,
     TEXT_DOCUMENT_HOVER,
+    TEXT_DOCUMENT_INLAY_HINT,
     TEXT_DOCUMENT_REFERENCES,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
@@ -35,6 +36,7 @@ from lsprotocol.types import (
     DocumentSymbolParams,
     FileSystemWatcher,
     HoverParams,
+    InlayHintParams,
     InitializeParams,
     ReferenceParams,
     Registration,
@@ -564,6 +566,20 @@ def document_symbol(
             jedi_project=ls.jedi_project,
             document=ls.workspace.get_document(params.text_document.uri),
         ).document_symbols()
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+@server.feature(TEXT_DOCUMENT_INLAY_HINT)
+def inlay_hint(ls: DjangoTemplateLanguageServer, params: InlayHintParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_INLAY_HINT}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).inlay_hints()
     except Exception as e:
         logger.error(e)
         return None
