@@ -17,6 +17,7 @@ from lsprotocol.types import (
     INITIALIZE,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
+    TEXT_DOCUMENT_DOCUMENT_SYMBOL,
     TEXT_DOCUMENT_HOVER,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
@@ -26,6 +27,7 @@ from lsprotocol.types import (
     DefinitionParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
+    DocumentSymbolParams,
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
@@ -502,3 +504,19 @@ def files_changed(
     logger.debug(f"PARAMS: {params}")
     # TODO: Do partial collect based on changed file type
     ls.get_django_data()
+
+
+@server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
+def document_symbol(
+    ls: DjangoTemplateLanguageServer, params: DocumentSymbolParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DOCUMENT_SYMBOL}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).document_symbols()
+    except Exception as e:
+        logger.error(e)
+        return None
