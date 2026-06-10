@@ -11,10 +11,17 @@ from jedi.api.classes import Completion
 from lsprotocol.types import (
     CompletionItem,
     CompletionItemKind,
+    Diagnostic,
+    DiagnosticSeverity,
+    DocumentSymbol,
     Hover,
+    InsertTextFormat,
     Location,
     Position,
     Range,
+    SemanticTokenModifiers,
+    SemanticTokenTypes,
+    SymbolKind,
 )
 from pygls.workspace import TextDocument
 
@@ -316,6 +323,11 @@ class TemplateParser:
                 re.compile(r".*({{|{% \w+ ).*?([\w\d_\.]*)$"),
                 self.get_context_completions,
             ),
+            # Comment snippet trigger
+            (
+                re.compile(r".*{# $"),
+                self.get_comment_snippets,
+            ),
         ]
 
         for regex, completion in matchers:
@@ -429,6 +441,10 @@ class TemplateParser:
         prefix = match.group(1)
         logger.debug(f"Find tag matches for: {prefix}")
 
+        # Snippet completions when tag start has space but no tag name yet
+        if prefix == "" and match.group(0).endswith("{% "):
+            return self.get_snippet_completions(match, line=line, character=character)
+
         # Get all avaible tags in template
         available_tags = {
             tag.name: tag
@@ -467,6 +483,46 @@ class TemplateParser:
                 )
 
         return [tag for tag in tags.values() if tag.label.startswith(prefix)]
+
+    def get_snippet_completions(self, match, **kwargs):
+        """Return snippet completions for common Django template patterns."""
+        snippets = [
+            ("for", "for ${1:item} in ${2:items} %}\n    $0\n{% endfor"),
+            ("if", "if ${1:condition} %}\n    $0\n{% endif"),
+            ("ife", "if ${1:condition} %}\n    $0\n{% elif ${2:other} %}\n    \n{% else %}\n    \n{% endif"),
+            ("url", "url '${1:name}'$0"),
+            ("block", "block ${1:name} %}\n    $0\n{% endblock ${1:name}"),
+            ("static", "static '${1:path}'$0"),
+            ("with", "with ${1:var}=${2:value} %}\n    $0\n{% endwith"),
+            ("extends", "extends '${1:base.html}'$0"),
+            ("include", "include '${1:template}'$0"),
+            ("load", "load ${1:library}$0"),
+            ("comment", "comment %}\n    $0\n{% endcomment"),
+        ]
+        return [
+            CompletionItem(
+                label=f"{trigger}  (snippet)",
+                insert_text=body,
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text=f"000:{trigger}",
+                detail=f"{{% {trigger} %}} ...",
+            )
+            for trigger, body in snippets
+        ]
+
+    def get_comment_snippets(self, match, **kwargs):
+        """Return snippet completions for Django comments."""
+        return [
+            CompletionItem(
+                label="type  (snippet)",
+                insert_text="type ${1:var}: ${2:module.Class} #}$0",
+                insert_text_format=InsertTextFormat.Snippet,
+                kind=CompletionItemKind.Snippet,
+                sort_text="000:type",
+                detail="{# type var: module.Class #}",
+            ),
+        ]
 
     def get_filter_completions(self, match: Match, **kwargs):
         prefix = match.group(2)
@@ -557,6 +613,243 @@ class TemplateParser:
             item.documentation = completion.docstring()
 
         return item
+
+    ###########################################################################
+    # Document Symbols
+    ###########################################################################
+    def document_symbols(self):
+        symbols = []
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+        for line_idx, line in enumerate(self.document.lines):
+            for ext_match in re_extends.finditer(line):
+                name = ext_match.group(1)
+                sc, ec = ext_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"extends: {name}", kind=SymbolKind.File,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+            for inc_match in re_include.finditer(line):
+                name = inc_match.group(1)
+                sc, ec = inc_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=f"include: {name}", kind=SymbolKind.File,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+            if block_match := re_block.search(line):
+                name = block_match.group(1)
+                sc, ec = block_match.span(1)
+                symbols.append(DocumentSymbol(
+                    name=name, kind=SymbolKind.Module,
+                    range=Range(start=Position(line=line_idx, character=0), end=Position(line=line_idx+1, character=0)),
+                    selection_range=Range(start=Position(line=line_idx, character=sc), end=Position(line=line_idx, character=ec)),
+                ))
+        return symbols
+
+    ###########################################################################
+    # Semantic Tokens
+    ###########################################################################
+
+    # Token legend indices (order MUST stay stable)
+    TOKEN_TYPES = [
+        SemanticTokenTypes.Keyword,       # 0: Django tags
+        SemanticTokenTypes.Function,      # 1: Filters
+        SemanticTokenTypes.Variable,      # 2: Context variables
+        SemanticTokenTypes.String,        # 3: Quoted strings
+        SemanticTokenTypes.Namespace,     # 4: Library names in {% load %}
+        SemanticTokenTypes.Property,      # 5: Block names
+        SemanticTokenTypes.Comment,       # 6: Django comments
+    ]
+    TOKEN_MODIFIERS = [
+        SemanticTokenModifiers.Declaration,     # 0
+        SemanticTokenModifiers.Readonly,        # 1
+        SemanticTokenModifiers.DefaultLibrary,  # 2
+    ]
+
+    def semantic_tokens(self):
+        """Return encoded semantic tokens for the entire document."""
+        data = []
+        prev_line = 0
+        prev_char = 0
+
+        # Tag keywords (built-in + library tags) for type 0
+        tag_keywords = {
+            "autoescape", "block", "comment", "csrf_token", "cycle", "debug",
+            "extends", "filter", "firstof", "for", "if", "ifchanged",
+            "include", "load", "lorem", "now", "regroup", "resetcycle",
+            "spaceless", "templatetag", "url", "verbatim", "widthratio",
+            "with", "endautoescape", "endblock", "endcomment", "endfilter",
+            "endfor", "endif", "endifchanged", "endspaceless", "endverbatim",
+            "endwith", "else", "elif", "empty",
+            "blocktrans", "endblocktrans", "blocktranslate", "endblocktranslate",
+            "get_available_languages", "get_language_info", "get_current_language",
+            "get_current_language_bidi", "trans", "translate",
+            "language", "endlanguage",
+            "localize", "endlocalize", "timezone", "endtimezone",
+            "get_current_timezone",
+            "static", "get_static_prefix", "get_media_prefix",
+            "cache", "endcache", "get_language_info_list",
+        }
+
+        def encode(line_num, char_start, length, type_idx, modifier_flags=0):
+            """Encode a token using delta encoding."""
+            nonlocal prev_line, prev_char
+            delta_line = line_num - prev_line
+            delta_char = char_start - (prev_char if delta_line == 0 else 0)
+            prev_line = line_num
+            prev_char = char_start
+            data.extend([delta_line, delta_char, length, type_idx, modifier_flags])
+
+        for line_idx, line in enumerate(self.document.lines):
+            pos = 0
+            while pos < len(line):
+                # Django comment {# ... #}
+                if line[pos:].startswith('{#') and pos + 1 < len(line):
+                    end = line.index('#}', pos + 2) if '#}' in line[pos+2:] else len(line)
+                    encode(line_idx, pos, end - pos + 2, 6)  # type: comment
+                    pos = end + 2
+                    continue
+
+                # Django tag {% ... %}
+                if line[pos:].startswith('{%') and pos + 1 < len(line):
+                    end_pos = line.index('%}', pos + 2) if '%}' in line[pos+2:] else len(line)
+                    tag_raw = line[pos+2:end_pos]
+                    tag_content = tag_raw.strip()
+
+                    # Emit the tag keyword
+                    parts = tag_content.split(None, 1)
+                    if parts:
+                        keyword = parts[0]
+                        # Find keyword position in the raw tag (account for leading whitespace)
+                        kw_pos = tag_raw.find(keyword)
+                        if kw_pos != -1:
+                            encode(line_idx, pos + 2 + kw_pos,
+                                   len(keyword), 0)  # type: keyword
+
+                            # Emit block name as property
+                            if keyword in ("block", "endblock") and len(parts) > 1:
+                                name_parts = parts[1].split(None, 1)
+                                name = name_parts[0]
+                                name_pos = tag_raw.find(name, kw_pos + len(keyword))
+                                if name_pos != -1:
+                                    encode(line_idx, pos + 2 + name_pos,
+                                           len(name), 5)  # type: property
+
+                            # Emit library names as namespace
+                            if keyword == "load" and len(parts) > 1:
+                                after_kw = kw_pos + len(keyword)
+                                for lib in parts[1].split():
+                                    lib_pos = tag_raw.find(lib, after_kw)
+                                    if lib_pos != -1:
+                                        encode(line_idx, pos + 2 + lib_pos, len(lib), 4)
+
+                    pos = end_pos + 2
+                    continue
+
+                # Django variable {{ ... }} — highlight the filter names
+                if line[pos:].startswith('{{') and pos + 1 < len(line):
+                    end_pos = line.index('}}', pos + 2) if '}}' in line[pos+2:] else len(line)
+                    var_content = line[pos+2:end_pos]
+                    # Emit filter names
+                    pipe_pos = var_content.find('|')
+                    while pipe_pos != -1:
+                        filter_start = pipe_pos + 1
+                        filter_end = filter_start
+                        while filter_end < len(var_content) and (
+                            var_content[filter_end].isalnum() or var_content[filter_end] == '_'):
+                            filter_end += 1
+                        if filter_end > filter_start:
+                            filter_name = var_content[filter_start:filter_end]
+                            encode(line_idx, pos + 2 + filter_start, len(filter_name), 1, 0)  # type: function
+                        pipe_pos = var_content.find('|', filter_end)
+                    pos = end_pos + 2
+                    continue
+
+                # String literals (in extends, include, url, static)
+                if pos < len(line) and line[pos] in ("'", '"'):
+                    quote = line[pos]
+                    end_q = line.find(quote, pos + 1)
+                    if end_q != -1:
+                        # Check if this comes after a relevant tag
+                        before = line[:pos].strip()
+                        if any(before.endswith(w) for w in ('extends', 'include', 'url', 'static')):
+                            encode(line_idx, pos + 1, end_q - pos - 1, 3, 0)  # type: string
+                        pos = end_q + 1
+                        continue
+
+                pos += 1
+
+        return data
+
+    ###########################################################################
+    # Diagnostics
+    ###########################################################################
+    def diagnostics(self):
+        items = []
+        context = self.get_context(line=None, character=None)
+        known_vars = set(context.keys())
+        loaded_libs = self.loaded_libraries
+        re_var = re.compile(r"{{\s*([\w.]+)")
+        re_url = re.compile(r"""{%\s*url\s+['"]([\w\-:]+)['"]""")
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_block_open = re.compile(r"{%\s*block\s+(\w+)\s*%}")
+        re_block_close = re.compile(r"{%\s*endblock\s+(\w+)?\s*%}")
+        re_tag_use = re.compile(r"{%\s*(\w+)")
+        TAG_NO_CONTEXT = {"endblock","endfor","endif","endwith","endcomment","endautoescape","endfilter","endifchanged","endspaceless","endverbatim","endcache","endlocalize","endtimezone","endblocktrans","endblocktranslate","endlanguage","else","elif","empty","plural","comment","csrf_token","debug","spaceless","load","extends","include","block","url","static","now","cycle","firstof","regroup","widthratio","lorem","templatetag","resetcycle","verbatim"}
+        for line_idx, line in enumerate(self.document.lines):
+            for var_match in re_var.finditer(line):
+                var_name = var_match.group(1)
+                root_var = var_name.split(".")[0]
+                if root_var not in known_vars and root_var not in {"True","False","None"} and not root_var.startswith("_"):
+                    sc = var_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(var_name))),message=f"Unresolved variable '{var_name}'.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for url_match in re_url.finditer(line):
+                url_name = url_match.group(1)
+                if url_name not in self.workspace_index.urls:
+                    sc = url_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(url_name))),message=f"Unresolved URL '{url_name}'.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for ext_match in re_extends.finditer(line):
+                tmpl_name = ext_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = ext_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tmpl_name))),message=f"Template '{tmpl_name}' not found.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+            for inc_match in re_include.finditer(line):
+                tmpl_name = inc_match.group(1)
+                if tmpl_name not in self.workspace_index.templates:
+                    sc = inc_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tmpl_name))),message=f"Included template '{tmpl_name}' not found.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        block_stack = []
+        for line_idx, line in enumerate(self.document.lines):
+            if open_match := re_block_open.search(line):
+                block_stack.append((open_match.group(1), line_idx))
+            if close_match := re_block_close.search(line):
+                close_name = close_match.group(1)
+                if not block_stack:
+                    sc = close_match.start(1) if close_name else close_match.start(0)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+(len(close_name) if close_name else 9))),message="Unexpected {% endblock %} with no matching {% block %}.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+                    continue
+                open_name, open_line = block_stack.pop()
+                if close_name and close_name != open_name:
+                    sc = close_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(close_name))),message=f"Block name mismatch: 'endblock {close_name}' closes 'block {open_name}' (line {open_line+1}).",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        tag_to_lib = {}
+        for lib_name, lib in self.workspace_index.libraries.items():
+            for tag_name in lib.tags:
+                tag_to_lib.setdefault(tag_name, lib_name)
+        for line_idx, line in enumerate(self.document.lines):
+            for tag_match in re_tag_use.finditer(line):
+                tag_name = tag_match.group(1)
+                if tag_name in TAG_NO_CONTEXT:
+                    continue
+                provider_lib = tag_to_lib.get(tag_name)
+                if provider_lib and provider_lib != BUILTIN and provider_lib not in loaded_libs:
+                    sc = tag_match.start(1)
+                    items.append(Diagnostic(range=Range(start=Position(line=line_idx,character=sc),end=Position(line=line_idx,character=sc+len(tag_name))),message=f"Tag '{tag_name}' requires `{{% load {provider_lib} %}}`.",severity=DiagnosticSeverity.Warning,source="django-template-lsp"))
+        return items
 
     ###################################################################################
     # Hover
@@ -739,3 +1032,66 @@ class TemplateParser:
         if match_after := re.match(regex, self.document.lines[line][character:]):
             return first_part + match_after.group(1)
         return first_part
+
+    ###########################################################################
+    # References
+    ###########################################################################
+    def references(self, line, character):
+        """Find all references to the symbol at the cursor position."""
+        line_fragment = self.document.lines[line][:character]
+
+        # URL references
+        url_re = re.compile(r"""{%\s*url\s+['"]([\w\-:]*)""")
+        tmpl_re = re.compile(r"""{%\s*(extends|include)\s+['"]([^'"]*)""")
+
+        if url_match := url_re.search(line_fragment):
+            url_name = self._get_full_definition_name(
+                line, character, url_match.group(1), regex=r"^([\w\d:\-]+).*"
+            )
+            logger.debug(f"Find references for URL: {url_name}")
+            locations = []
+            re_url_ref = re.compile(
+                r"""{%\s*url\s+['"]""" + re.escape(url_name) + r"""['"]"""
+            )
+            for tmpl_name, tmpl in self.workspace_index.templates.items():
+                if tmpl.path:
+                    location, path = tmpl.path.split(":", 1)
+                    locations.append(
+                        self.create_location(location, path, 0)
+                    )
+            if url_name in self.workspace_index.url_references:
+                for ref_tmpl in self.workspace_index.url_references[url_name]:
+                    if tmpl := self.workspace_index.templates.get(ref_tmpl):
+                        if tmpl.path:
+                            loc, path = tmpl.path.split(":", 1)
+                            locations.append(
+                                self.create_location(loc, path, 0)
+                            )
+            return list({loc.uri: loc for loc in locations}.values())
+
+        # Template references (extends/include)
+        if tmpl_match := tmpl_re.search(line_fragment):
+            tmpl_name = self._get_full_definition_name(
+                line, character, tmpl_match.group(2),
+                regex=r"^([^'\"]+).*"
+            )
+            logger.debug(f"Find references for template: {tmpl_name}")
+            locations = []
+
+            # Self location
+            if tmpl := self.workspace_index.templates.get(tmpl_name):
+                if tmpl.path:
+                    loc, path = tmpl.path.split(":", 1)
+                    locations.append(self.create_location(loc, path, 0))
+
+            # Referencing templates
+            if tmpl_name in self.workspace_index.template_references:
+                for ref_tmpl in self.workspace_index.template_references[tmpl_name]:
+                    if ref_tmpl_data := self.workspace_index.templates.get(ref_tmpl):
+                        if ref_tmpl_data.path:
+                            loc, path = ref_tmpl_data.path.split(":", 1)
+                            locations.append(self.create_location(loc, path, 0))
+
+            return list({loc.uri: loc for loc in locations}.values())
+
+        return None

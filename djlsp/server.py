@@ -17,7 +17,12 @@ from lsprotocol.types import (
     INITIALIZE,
     TEXT_DOCUMENT_COMPLETION,
     TEXT_DOCUMENT_DEFINITION,
+    TEXT_DOCUMENT_DID_OPEN,
+    TEXT_DOCUMENT_DID_SAVE,
+    TEXT_DOCUMENT_DOCUMENT_SYMBOL,
     TEXT_DOCUMENT_HOVER,
+    TEXT_DOCUMENT_REFERENCES,
+    TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL,
     WORKSPACE_DID_CHANGE_WATCHED_FILES,
     CompletionItem,
     CompletionList,
@@ -26,11 +31,17 @@ from lsprotocol.types import (
     DefinitionParams,
     DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
+    DocumentSymbolParams,
     FileSystemWatcher,
     HoverParams,
     InitializeParams,
+    ReferenceParams,
     Registration,
     RegistrationParams,
+    SemanticTokensLegend,
+    SemanticTokensParams,
 )
 from pygls.server import LanguageServer
 
@@ -502,3 +513,89 @@ def files_changed(
     logger.debug(f"PARAMS: {params}")
     # TODO: Do partial collect based on changed file type
     ls.get_django_data()
+
+
+@server.feature(TEXT_DOCUMENT_REFERENCES)
+def references(ls: DjangoTemplateLanguageServer, params: ReferenceParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_REFERENCES}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).references(params.position.line, params.position.character)
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+def _publish_diagnostics(ls: DjangoTemplateLanguageServer, uri: str):
+    """Run diagnostics on a document and publish them."""
+    try:
+        document = ls.workspace.get_document(uri)
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=document,
+        )
+        diags = parser.diagnostics()
+        ls.publish_diagnostics(uri, diags)
+    except Exception as e:
+        logger.error(f"Diagnostics failed for {uri}: {e}")
+
+
+@server.feature(TEXT_DOCUMENT_DID_OPEN)
+def did_open(ls: DjangoTemplateLanguageServer, params: DidOpenTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_OPEN}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_DID_SAVE)
+def did_save(ls: DjangoTemplateLanguageServer, params: DidSaveTextDocumentParams):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DID_SAVE}")
+    _publish_diagnostics(ls, params.text_document.uri)
+
+
+@server.feature(TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL)
+def semantic_tokens_full(
+    ls: DjangoTemplateLanguageServer, params: SemanticTokensParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL}")
+    try:
+        parser = TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        )
+        data = parser.semantic_tokens()
+        from lsprotocol.types import SemanticTokens
+        return SemanticTokens(
+            data=data,
+            result_id=None,
+        )
+    except Exception as e:
+        logger.error(e)
+        return None
+
+
+# Semantic token legend
+SEMANTIC_TOKEN_LEGEND = SemanticTokensLegend(
+    token_types=[str(t) for t in TemplateParser.TOKEN_TYPES],
+    token_modifiers=[str(m) for m in TemplateParser.TOKEN_MODIFIERS],
+)
+
+
+@server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
+def document_symbol(
+    ls: DjangoTemplateLanguageServer, params: DocumentSymbolParams
+):
+    logger.info(f"COMMAND: {TEXT_DOCUMENT_DOCUMENT_SYMBOL}")
+    try:
+        return TemplateParser(
+            workspace_index=ls.workspace_index,
+            jedi_project=ls.jedi_project,
+            document=ls.workspace.get_document(params.text_document.uri),
+        ).document_symbols()
+    except Exception as e:
+        logger.error(e)
+        return None
