@@ -17,6 +17,8 @@ from lsprotocol.types import (
     FoldingRange,
     FoldingRangeKind,
     Hover,
+    InlayHint,
+    InlayHintKind,
     InsertTextFormat,
     Location,
     Position,
@@ -786,6 +788,82 @@ class TemplateParser:
 
         return data
 
+    ###########################################################################
+    # Inlay Hints
+    ###########################################################################
+    def inlay_hints(self):
+        """Return inlay hints showing resolved paths and types."""
+        hints = []
+        re_url = re.compile(r"""{%\s*url\s+['"]([\w\-:]+)['"]""")
+        re_extends = re.compile(r"""{%\s*extends\s+['"]([^'"]+)['"]""")
+        re_include = re.compile(r"""{%\s*include\s+['"]([^'"]+)['"]""")
+        re_static = re.compile(r"""{%\s*static\s+['"]([^'"]+)['"]""")
+        re_type = re.compile(r".*{# type (\w+) ?: ?([\w.]+).*#}")
+
+        for line_idx, line in enumerate(self.document.lines):
+            # URL names -> show resolved source path
+            for m in re_url.finditer(line):
+                url_name = m.group(1)
+                if url := self.workspace_index.urls.get(url_name):
+                    label = "-> " + (url.source if url.source else "/" + url_name + "/")
+                    hints.append(InlayHint(
+                        position=Position(line=line_idx, character=m.end()),
+                        label=label,
+                        kind=InlayHintKind.Parameter,
+                        padding_left=True,
+                    ))
+
+            # extends -> show file path
+            for m in re_extends.finditer(line):
+                tmpl_name = m.group(1)
+                if tmpl := self.workspace_index.templates.get(tmpl_name):
+                    if tmpl.path:
+                        label = "-> " + tmpl.path.split(":", 1)[-1]
+                        hints.append(InlayHint(
+                            position=Position(line=line_idx, character=m.end()),
+                            label=label,
+                            kind=InlayHintKind.Parameter,
+                            padding_left=True,
+                        ))
+
+            # include -> show file path
+            for m in re_include.finditer(line):
+                tmpl_name = m.group(1)
+                if tmpl := self.workspace_index.templates.get(tmpl_name):
+                    if tmpl.path:
+                        label = "-> " + tmpl.path.split(":", 1)[-1]
+                        hints.append(InlayHint(
+                            position=Position(line=line_idx, character=m.end()),
+                            label=label,
+                            kind=InlayHintKind.Parameter,
+                            padding_left=True,
+                        ))
+
+            # static -> show resolved path
+            for m in re_static.finditer(line):
+                static_path = m.group(1)
+                if static_path in self.workspace_index.static_files:
+                    hints.append(InlayHint(
+                        position=Position(line=line_idx, character=m.end()),
+                        label="-> static/" + static_path,
+                        kind=InlayHintKind.Parameter,
+                        padding_left=True,
+                    ))
+
+            # type comments -> show as type hint after variable usage
+            for m in re_type.finditer(line):
+                var_name = m.group(1)
+                var_type = m.group(2)
+                var_re = re.compile(r'\b' + re.escape(var_name) + r'\b')
+                for vm in var_re.finditer(line):
+                    hints.append(InlayHint(
+                        position=Position(line=line_idx, character=vm.end()),
+                        label=": " + var_type,
+                        kind=InlayHintKind.Type,
+                        padding_left=True,
+                    ))
+
+        return hints
     ###########################################################################
     # Diagnostics
     ###########################################################################
